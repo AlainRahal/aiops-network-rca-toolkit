@@ -1,0 +1,20 @@
+{
+  "name": "aiops-network-rca-toolkit",
+  "version": "1.0.0",
+  "description": "Zero-dependency AIOps toolkit for sanitizing switch/field syslogs, synthesizing structured JSON RCA records, and validating L2/L3 cutover plans.",
+  "type": "module",
+  "main": "./src/rca.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "aiops",
+    "network-engineering",
+    "rca",
+    "cisco",
+    "aruba",
+    "netdevops"
+  ],
+  "author": "Alain Rahal <https://github.com/AlainRahal>",
+  "license": "MIT"
+}
