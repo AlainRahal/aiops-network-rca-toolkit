@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  auditDeviceConfig,
   sanitizeNetworkLog,
   synthesizeRcaPayload,
   validateCutoverChecklist
@@ -21,7 +22,7 @@ test('sanitizeNetworkLog redacts IPv4, MACs, SNMP communities, and secrets', () 
   assert.match(cleaned, /\[REDACTED_MAC\]/);
 });
 
-test('synthesizeRcaPayload extracts structured metrics and enforces human approval', () => {
+test('synthesizeRcaPayload extracts structured metrics, priority scoring, and human approval gate', () => {
   const log = [
     '%SPANTREE-5-TOPOTRAP: Topology Change on vlan 20',
     '%EC-5-L3DONTBNDL: Gi1/0/25 LACP suspended due to mismatch',
@@ -29,9 +30,11 @@ test('synthesizeRcaPayload extracts structured metrics and enforces human approv
   ].join('\n');
 
   const payload = synthesizeRcaPayload(log, { platform: 'ArubaOS-CX / Cisco' });
+  assert.equal(payload.schemaVersion, '2.0');
   assert.equal(payload.metrics.stpTopologyChanges, 1);
   assert.equal(payload.metrics.lacpSuspensions, 1);
   assert.equal(payload.metrics.linkFlaps, 1);
+  assert.equal(payload.priority, 'P1');
   assert.equal(payload.requiresHumanApproval, true);
   assert.ok(payload.recommendedChecks.length >= 3);
 });
@@ -60,4 +63,30 @@ test('validateCutoverChecklist requires 10/10 verification gates before deployme
   const result = validateCutoverChecklist(partial);
   assert.equal(result.readyForCutover, false);
   assert.deepEqual(result.missingChecks, ['rollbackTriggerDocumented']);
+});
+
+test('auditDeviceConfig distinguishes hardened switch configs from insecure cleartext configs', () => {
+  const hardened = [
+    'service password-encryption',
+    'ip ssh version 2',
+    'no ip http server',
+    'spanning-tree portfast bpduguard default',
+    'line vty 0 4',
+    ' transport input ssh'
+  ].join('\n');
+  const pass = auditDeviceConfig(hardened);
+  assert.equal(pass.score, 100);
+  assert.equal(pass.compliant, true);
+
+  const weak = [
+    'ip http server',
+    'snmp-server community public RO',
+    'line vty 0 4',
+    ' transport input telnet ssh'
+  ].join('\n');
+  const fail = auditDeviceConfig(weak);
+  assert.equal(fail.compliant, false);
+  assert.ok(fail.score < 50);
+  assert.ok(fail.findings.some((f) => f.control === 'MGMT_TRANSPORT'));
+  assert.ok(fail.findings.some((f) => f.control === 'SNMP_AUTH'));
 });
