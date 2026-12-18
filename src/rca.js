@@ -101,42 +101,137 @@ export function validateCutoverChecklist(checklist) {
 }
 
 /**
- * Audit Cisco IOS-XE / ArubaOS-CX switch configuration text for security hardening posture.
- * Checks SSHv2, cleartext Telnet/HTTP servers, weak SNMP communities, BPDU guard, and password encryption.
+ * Parse Cisco IOS-XE / ArubaOS-CX configuration text into global directives and indented/delimited blocks.
+ * Ignores comment lines (`!` / `#`) so historical notes never trigger false positives.
  * @param {string} configText
- * @returns {{ score: number, maxScore: number, compliant: boolean, findings: Array<{ control: string, severity: string, message: string }> }}
+ * @returns {{ globalLines: string[], blocks: Array<{ header: string, type: string, lines: string[] }> }}
+ */
+export function parseConfigBlocks(configText) {
+  const rawLines = String(configText).split(/\r?\n/);
+  const globalLines = [];
+  const blocks = [];
+  let current = null;
+
+  for (const raw of rawLines) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('!') || trimmed.startsWith('#')) {
+      if (trimmed === '!' && current) {
+        blocks.push(current);
+        current = null;
+      }
+      continue;
+    }
+
+    const isIndented = /^\s+/.test(raw);
+    if (isIndented && current) {
+      current.lines.push(trimmed);
+      continue;
+    }
+
+    if (current) {
+      blocks.push(current);
+      current = null;
+    }
+
+    if (/^(interface|line\s+vty|router\s+(?:ospf|bgp)|vlan\s+\d+)\b/i.test(trimmed)) {
+      const type = trimmed.split(/\s+/)[0].toLowerCase();
+      current = { header: trimmed, type, lines: [] };
+    } else {
+      globalLines.push(trimmed);
+    }
+  }
+
+  if (current) {
+    blocks.push(current);
+  }
+
+  return { globalLines, blocks };
+}
+
+/**
+ * Audit Cisco IOS-XE / ArubaOS-CX switch configuration text using hierarchical block parsing.
+ * Distinguishes comments, shutdown ports, trunk uplinks, and active access ports to avoid false positives.
+ * @param {string} configText
+ * @returns {{ score: number, maxScore: number, compliant: boolean, parsedSummary: { interfaces: number, vtyLines: number }, findings: Array<{ control: string, severity: string, scope: string, message: string }> }}
  */
 export function auditDeviceConfig(configText) {
   if (typeof configText !== 'string' || configText.trim().length === 0) {
     throw new Error('Switch configuration text is required.');
   }
 
+  const { globalLines, blocks } = parseConfigBlocks(configText);
   const findings = [];
   let score = 100;
 
-  if (/transport\s+input\s+.*\btelnet\b/i.test(configText) || /\btelnet-server\b/i.test(configText)) {
+  const hasGlobal = (re) => globalLines.some((line) => re.test(line));
+  const vtyBlocks = blocks.filter((b) => b.type === 'line');
+  const interfaceBlocks = blocks.filter((b) => b.type === 'interface');
+
+  // 1. VTY Management Transport (per-block rather than flat file regex)
+  if (hasGlobal(/\btelnet-server\b/i)) {
     score -= 25;
-    findings.push({ control: 'MGMT_TRANSPORT', severity: 'CRITICAL', message: 'Cleartext Telnet management enabled; enforce SSHv2 only.' });
+    findings.push({ control: 'MGMT_TRANSPORT', severity: 'CRITICAL', scope: 'global', message: 'Global telnet-server enabled; disable cleartext management.' });
   }
-  if (/^\s*ip\s+http\s+server\b/im.test(configText) && !/^\s*no\s+ip\s+http\s+server\b/im.test(configText)) {
+  for (const vty of vtyBlocks) {
+    const transportLine = vty.lines.find((l) => /^transport\s+input\b/i.test(l));
+    if (transportLine && /\btelnet\b/i.test(transportLine)) {
+      score -= 25;
+      findings.push({ control: 'MGMT_TRANSPORT', severity: 'CRITICAL', scope: vty.header, message: `Cleartext Telnet permitted on ${vty.header}; enforce SSHv2 only.` });
+    } else if (!transportLine || !/\bssh\b/i.test(transportLine)) {
+      score -= 15;
+      findings.push({ control: 'MGMT_TRANSPORT', severity: 'HIGH', scope: vty.header, message: `Explicit 'transport input ssh' missing on ${vty.header}.` });
+    }
+  }
+
+  // 2. HTTP Management Server
+  const httpOn = hasGlobal(/^ip\s+http\s+server\b/i);
+  const httpOff = hasGlobal(/^no\s+ip\s+http\s+server\b/i);
+  if (httpOn && !httpOff) {
     score -= 15;
-    findings.push({ control: 'HTTP_SERVER', severity: 'HIGH', message: 'Unencrypted HTTP management server active; restrict to HTTPS or disable.' });
+    findings.push({ control: 'HTTP_SERVER', severity: 'HIGH', scope: 'global', message: 'Unencrypted HTTP management server active; disable or restrict to HTTPS.' });
   }
-  if (!/ip\s+ssh\s+version\s+2|ssh\s+server\s+vrf/i.test(configText)) {
+
+  // 3. Explicit SSHv2 Enforcement
+  if (!hasGlobal(/^ip\s+ssh\s+version\s+2\b|^ssh\s+server\s+vrf\b/i)) {
     score -= 20;
-    findings.push({ control: 'SSH_VERSION', severity: 'HIGH', message: 'Explicit SSHv2 enforcement missing.' });
+    findings.push({ control: 'SSH_VERSION', severity: 'HIGH', scope: 'global', message: 'Explicit SSHv2 enforcement missing.' });
   }
-  if (/snmp-server\s+community\s+(public|private)\b/i.test(configText)) {
+
+  // 4. SNMPv1/v2c Default Communities
+  const weakSnmp = globalLines.find((l) => /^snmp-server\s+community\s+(public|private)\b/i.test(l));
+  if (weakSnmp) {
     score -= 20;
-    findings.push({ control: 'SNMP_AUTH', severity: 'CRITICAL', message: 'Default SNMPv1/v2c community string detected; migrate to SNMPv3 authPriv.' });
+    findings.push({ control: 'SNMP_AUTH', severity: 'CRITICAL', scope: 'global', message: 'Default SNMPv1/v2c community string detected; migrate to SNMPv3 authPriv.' });
   }
-  if (!/bpdu-?guard/i.test(configText)) {
-    score -= 10;
-    findings.push({ control: 'STP_HARDENING', severity: 'MEDIUM', message: 'Edge BPDU Guard policy missing.' });
+
+  // 5. STP BPDU Guard (context-aware: active access ports only, never trunk uplinks or shutdown ports)
+  const globalBpduDefault = hasGlobal(/^spanning-tree\s+portfast\s+bpduguard\s+default\b/i);
+  if (!globalBpduDefault) {
+    const unprotectedAccess = interfaceBlocks.filter((iface) => {
+      const isShutdown = iface.lines.some((l) => /^shutdown\b/i.test(l));
+      const isAccess = iface.lines.some((l) => /^switchport\s+mode\s+access\b/i.test(l));
+      const hasBpduGuard = iface.lines.some((l) => /bpdu-?guard\s+enable/i.test(l));
+      return !isShutdown && isAccess && !hasBpduGuard;
+    });
+
+    if (unprotectedAccess.length > 0) {
+      score -= 10;
+      findings.push({
+        control: 'STP_HARDENING',
+        severity: 'MEDIUM',
+        scope: unprotectedAccess.map((i) => i.header).join(', '),
+        message: `Access port(s) missing BPDU Guard without global default: ${unprotectedAccess.map((i) => i.header).join(', ')}.`
+      });
+    } else if (interfaceBlocks.length === 0 && !hasGlobal(/bpdu-?guard/i)) {
+      score -= 10;
+      findings.push({ control: 'STP_HARDENING', severity: 'MEDIUM', scope: 'global', message: 'Edge BPDU Guard policy missing.' });
+    }
   }
-  if (!/service\s+password-encryption|enable\s+secret|ciphertext/i.test(configText)) {
+
+  // 6. Encrypted Credential Storage
+  if (!hasGlobal(/^service\s+password-encryption\b|^enable\s+secret\b|ciphertext/i)) {
     score -= 10;
-    findings.push({ control: 'SECRET_STORAGE', severity: 'MEDIUM', message: 'Encrypted credential storage directive missing.' });
+    findings.push({ control: 'SECRET_STORAGE', severity: 'MEDIUM', scope: 'global', message: 'Encrypted credential storage directive missing.' });
   }
 
   score = Math.max(0, score);
@@ -144,6 +239,10 @@ export function auditDeviceConfig(configText) {
     score,
     maxScore: 100,
     compliant: findings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH').length === 0,
+    parsedSummary: {
+      interfaces: interfaceBlocks.length,
+      vtyLines: vtyBlocks.length
+    },
     findings
   };
 }
