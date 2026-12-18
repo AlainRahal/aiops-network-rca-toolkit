@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   auditDeviceConfig,
+  parseConfigBlocks,
   sanitizeNetworkLog,
   synthesizeRcaPayload,
   validateCutoverChecklist
@@ -89,4 +90,49 @@ test('auditDeviceConfig distinguishes hardened switch configs from insecure clea
   assert.ok(fail.score < 50);
   assert.ok(fail.findings.some((f) => f.control === 'MGMT_TRANSPORT'));
   assert.ok(fail.findings.some((f) => f.control === 'SNMP_AUTH'));
+});
+
+test('parseConfigBlocks & auditDeviceConfig prevent false positives on comments, shutdown ports, and trunk uplinks', () => {
+  const cfg = [
+    '! Legacy note: transport input telnet was removed in 2024',
+    'service password-encryption',
+    'ip ssh version 2',
+    'no ip http server',
+    'interface GigabitEthernet1/0/1',
+    ' switchport mode trunk',
+    '!',
+    'interface GigabitEthernet1/0/2',
+    ' switchport mode access',
+    ' shutdown',
+    '!',
+    'line vty 0 4',
+    ' transport input ssh'
+  ].join('\n');
+
+  const parsed = parseConfigBlocks(cfg);
+  assert.equal(parsed.blocks.length, 3);
+
+  const audit = auditDeviceConfig(cfg);
+  assert.equal(audit.score, 100);
+  assert.equal(audit.compliant, true);
+  assert.deepEqual(audit.parsedSummary, { interfaces: 2, vtyLines: 1 });
+});
+
+test('auditDeviceConfig flags active access ports lacking BPDU Guard with exact interface scope', () => {
+  const cfg = [
+    'service password-encryption',
+    'ip ssh version 2',
+    'no ip http server',
+    'interface GigabitEthernet1/0/10',
+    ' switchport mode access',
+    '!',
+    'line vty 0 4',
+    ' transport input ssh'
+  ].join('\n');
+
+  const audit = auditDeviceConfig(cfg);
+  assert.equal(audit.score, 90);
+  const stp = audit.findings.find((f) => f.control === 'STP_HARDENING');
+  assert.ok(stp);
+  assert.match(stp.scope, /GigabitEthernet1\/0\/10/);
 });
