@@ -136,3 +136,20 @@ test('auditDeviceConfig flags active access ports lacking BPDU Guard with exact 
   assert.ok(stp);
   assert.match(stp.scope, /GigabitEthernet1\/0\/10/);
 });
+
+
+test('auditDeviceConfig handles hash comments, global telnet-server, and empty input rejection', () => {
+  assert.throws(() => auditDeviceConfig('   '), /required/);
+
+  const globalTelnet = [
+    '# Header comment with ip http server ignored',
+    'service password-encryption',
+    'ip ssh version 2',
+    'no ip http server',
+    'telnet-server'
+  ].join('\n');
+
+  const res = auditDeviceConfig(globalTelnet);
+  assert.equal(res.compliant, false);
+  assert.ok(res.findings.some((f) => f.control === 'MGMT_TRANSPORT' && f.scope === 'global'));
+});
